@@ -31,7 +31,7 @@ uv run python scripts/train_keyer.py --synthetic --preset depthpro2-s --init ran
 #    https://huggingface.co/settings/tokens. Start with ~10 clips; the full set is ~450 GB.
 uv run hf auth login
 uv run hf download nikopueringer/CorridorKeyDataset --repo-type dataset \
-    --include "Clip_000*/*" --local-dir /path/to/CorridorKeyDataset
+    --include "manifest.json" "Clip_000*/*" --local-dir /path/to/CorridorKeyDataset
 #    Later, drop --include for everything (it resumes and skips files already present).
 
 # 3. Verify downloads against the manifest md5s and check the compositing rule.
