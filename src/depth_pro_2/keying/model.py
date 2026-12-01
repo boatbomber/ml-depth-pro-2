@@ -15,6 +15,7 @@ The encoder (DINOv3 ViT with cross-frame attention) and the DPT decoder are reus
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Literal, Sequence
 
 import torch
@@ -91,6 +92,27 @@ class RGBAHead(nn.Module):
         return alpha, foreground
 
 
+def _load_apple_state(uri: str | Path) -> dict[str, torch.Tensor]:
+    """Load Depth Pro 2 weights from any of the places they are published.
+
+    Accepts a ``.pt`` path or URL, a ``.safetensors`` file, a folder holding
+    ``model.safetensors``, or a Hugging Face repo id such as ``apple/DepthPro2-L``.
+    """
+    text = str(uri)
+    path = Path(text).expanduser()
+    if not path.exists() and "/" in text and not text.startswith(("http://", "https://")):
+        from huggingface_hub import snapshot_download
+
+        path = Path(snapshot_download(text, allow_patterns=["*.safetensors", "*.json"]))
+    if path.is_dir():
+        path = path / "model.safetensors"
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        return load_file(str(path))
+    return dict(load_checkpoint(uri))
+
+
 class DepthPro2Keyer(nn.Module):
     """Video keyer: normalized frames ``(T, 3, H, W)`` to alpha ``(T, 1, H, W)`` and FG RGB."""
 
@@ -124,8 +146,10 @@ class DepthPro2Keyer(nn.Module):
         if mode == "random":
             return
         if mode == "apple":
-            uri = apple_checkpoint or self.config.checkpoint_uri
-            state = load_checkpoint(uri)
+            # Default: the preset's Hugging Face repo, e.g. apple/DepthPro2-L.
+            size = self.config.subfolder.split("-")[-1].upper()
+            uri = apple_checkpoint or f"apple/DepthPro2-{size}"
+            state = _load_apple_state(uri)
             keep = {
                 k: v for k, v in state.items() if k.startswith(("encoder.", "decoder."))
             }

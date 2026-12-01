@@ -40,7 +40,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--synthetic", action="store_true", help="Use synthetic clips (smoke test)")
     p.add_argument("--preset", default="depthpro2-l")
     p.add_argument("--init", choices=["apple", "dinov3", "random"], default="apple")
-    p.add_argument("--apple-checkpoint", help="Local path or URL; default is the preset's URL")
+    p.add_argument("--apple-checkpoint",
+                   help="HF repo id (default apple/DepthPro2-<size>), folder, .safetensors or .pt")
     p.add_argument("--out", type=Path, default=Path("out/keyer"))
     p.add_argument("--resume", type=Path, help="Checkpoint written by this script")
     # Data.
@@ -141,8 +142,8 @@ def validate(model, loader, device, weights, step, out_dir) -> dict[str, float]:
         for k, v in terms.items():
             sums[k] = sums.get(k, 0.0) + float(v.detach())
         count += 1
-        if i == 0:
-            save_preview(out_dir / f"val_{step:07d}.png", batch, alpha, fg)
+        if i < 4:
+            save_preview(out_dir / f"val_{step:07d}_{i}.png", batch, alpha, fg)
     model.train()
     return {f"val/{k}": v / max(1, count) for k, v in sums.items()}
 
