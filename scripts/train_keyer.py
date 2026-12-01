@@ -49,7 +49,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--clips-per-step", type=int, default=2, help="Gradient accumulation")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--srgb-exr", action="store_true", help="EXRs are already sRGB, not linear")
-    p.add_argument("--fg-premultiplied", action="store_true", help="FG EXRs are premultiplied")
+    p.add_argument("--fg-straight", action="store_true",
+                   help="FG EXRs are straight colour (CorridorKey's are premultiplied)")
     # Optimisation.
     p.add_argument("--steps", type=int, default=20_000)
     p.add_argument("--warmup", type=int, default=500)
@@ -170,7 +171,7 @@ def main() -> None:
             num_frames=args.frames,
             augment=ClipAugment(crop=crop),
             linear_exr=not args.srgb_exr,
-            fg_premultiplied=args.fg_premultiplied,
+            fg_premultiplied=not args.fg_straight,
         )
         train_set = CorridorKeyClips(args.data, split="train", **common)
         val_set = CorridorKeyClips(args.data, split="val", samples_per_epoch=args.val_clips,

@@ -34,8 +34,8 @@ uv run hf download nikopueringer/CorridorKeyDataset --repo-type dataset \
     --include "Clip_000*/*" --local-dir /path/to/CorridorKeyDataset
 #    Later, drop --include for everything (it resumes and skips files already present).
 
-# 3. Check the dataset's EXR conventions and get the right flags.
-uv run python scripts/inspect_corridorkey.py /path/to/CorridorKeyDataset --clips 5
+# 3. Verify downloads against the manifest md5s and check the compositing rule.
+uv run python scripts/inspect_corridorkey.py /path/to/CorridorKeyDataset --clips 3 --verify 10
 
 # 4. Train. Apple weights download on first use (or put them in ./checkpoints/).
 uv run python scripts/train_keyer.py --data /path/to/CorridorKeyDataset \
@@ -53,14 +53,18 @@ checkerboard), `last.pt`.
 Memory knobs if L does not fit: `--crop 384`, `--frames 2`, `--freeze-blocks 12`, or start with
 `--preset depthpro2-b` / `-s` to iterate faster.
 
-## Guesses to verify (marked GUESS in the code)
+## Dataset conventions (from the CorridorKey README) and remaining guesses
 
-- CorridorKey EXRs are scene-linear; FG is straight colour; `Input = FG·A + BG·(1−A)` in linear,
-  so BG is the plate. `inspect_corridorkey.py` checks all three and prints the flags to use
-  (`--srgb-exr`, `--fg-premultiplied`, `--loss-weight composite=0`).
-- HDR values above 1.0 are clipped after the sRGB conversion.
-- Loss weights, learning rates (new 3e-4, decoder 1e-4, encoder 1e-5), crop scale range.
-- Validation split is every 25th clip.
+- 1,079 clips, 52,480 frames, 2048x2048 float32 scene-linear RGBA EXRs, A always 1.
+  Alpha is in R (=G=B), clamped to [0, 1]. FG is premultiplied; the loader un-premultiplies it
+  in linear light, then converts everything to sRGB for the network.
+- `manifest.json` is used when present: clips not fully downloaded are skipped, duplicate md5s
+  are dropped, and `inspect_corridorkey.py --verify N` checks downloads against the md5s.
+- Validation is every 25th clip by clip number, so the split stays stable as more clips arrive.
+- GUESS: clipping HDR values above 1.0 after the sRGB conversion is acceptable for now.
+- GUESS: loss weights, learning rates (new 3e-4, decoder 1e-4, encoder 1e-5), crop scale range.
+- Each training clip reads 4 EXRs of 64 MB per frame, so data loading may be the bottleneck.
+  If GPU utilisation is low, pre-convert to half-res float16 `.npy`, or raise `--workers`.
 
 ## Things worth trying once the baseline trains
 

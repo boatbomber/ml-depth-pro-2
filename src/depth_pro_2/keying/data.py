@@ -1,20 +1,25 @@
 """Clip datasets for keying: CorridorKey EXR sequences, and a synthetic set for smoke tests.
 
-CorridorKey layout (from the Hugging Face card and file listing, 2026-12-01)::
+CorridorKey, per its README (1,079 clips, 52,480 frames)::
 
+    <root>/manifest.json            one entry per clip: name, frames, md5, description, ...
     <root>/Clip_0000/{Alpha,BG,FG,Input}/Frame_0000.exr ...
 
-Unverified (the files are gated, so nobody here has opened one yet; run
-``scripts/inspect_corridorkey.py`` first and set the flags it recommends):
+Every EXR is 2048x2048 float32 scene-linear RGBA with A always 1. ``Alpha`` is the matte in R=G=B
+(small overshoot outside [0, 1]); ``BG`` is the greenscreen plate without the subject; ``FG`` is
+the subject premultiplied by alpha; ``Input`` is FG composited over BG. So in linear light
+``Input = FG_premult + BG * (1 - Alpha)``, which the composite loss relies on.
 
-* GUESS: the EXRs are scene-linear, so they are converted to sRGB for the network.
-* GUESS: ``FG`` is straight (not premultiplied) colour; ``--fg-premultiplied`` flips that.
-* GUESS: ``Input = FG * Alpha + BG * (1 - Alpha)`` in linear light, i.e. ``BG`` is the
-  greenscreen plate behind the subject. The composite loss relies on it.
+The network sees sRGB-encoded values in [0, 1]: FG is un-premultiplied in linear light, then
+everything is converted to sRGB. HDR values above 1.0 are clipped (GUESS: acceptable for a first
+experiment; a log or soft-clip encoding would keep them).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import math
 import os
 import random
@@ -29,8 +34,30 @@ from torch.utils.data import Dataset
 from .color import linear_to_srgb
 
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+LOGGER = logging.getLogger(__name__)
 
 FOLDERS = ("Input", "Alpha", "FG", "BG")
+MD5_ORDER = ("Alpha", "BG", "FG", "Input")
+
+
+def clip_md5(clip_dir: str | Path) -> str:
+    """The manifest's checksum: every EXR's bytes, folders in Alpha, BG, FG, Input order."""
+    h = hashlib.md5()
+    for sub in MD5_ORDER:
+        for f in sorted(Path(clip_dir, sub).glob("Frame_*.exr")):
+            with open(f, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 24), b""):
+                    h.update(chunk)
+    return h.hexdigest()
+
+
+def load_manifest(root: str | Path) -> list[dict] | None:
+    path = Path(root) / "manifest.json"
+    if not path.exists():
+        return None
+    with open(path) as f:
+        data = json.load(f)
+    return data if isinstance(data, list) else list(data.values())
 
 
 def read_exr(path: str | Path) -> np.ndarray:
@@ -63,7 +90,7 @@ def read_exr(path: str | Path) -> np.ndarray:
 @dataclass
 class ClipAugment:
     crop: tuple[int, int] = (512, 512)  # (H, W), multiples of 32
-    scale_range: tuple[float, float] = (0.35, 1.0)  # GUESS: of the source's short side
+    scale_range: tuple[float, float] = (0.25, 1.0)  # GUESS; 0.25 of 2048 = 512 = whole frame
     hflip: bool = True
     frame_strides: tuple[int, ...] = (1, 1, 2)
 
@@ -100,16 +127,39 @@ class CorridorKeyClips(Dataset):
         val_every: int = 25,
         samples_per_epoch: int = 10_000,
         linear_exr: bool = True,
-        fg_premultiplied: bool = False,
+        fg_premultiplied: bool = True,
     ):
         self.root = Path(root)
-        clips = sorted(p for p in self.root.iterdir() if (p / "Input").is_dir())
-        if not clips:
+        present = {p.name: p for p in self.root.iterdir() if (p / "Input").is_dir()}
+        if not present:
             raise FileNotFoundError(f"No clips with an Input/ folder under {self.root}")
-        is_val = [i % val_every == 0 for i in range(len(clips))]
+        manifest = load_manifest(self.root)
+        if manifest:
+            # Skip clips not (fully) downloaded yet and duplicates (same md5), keeping the first.
+            seen, clips = set(), []
+            for entry in sorted(manifest, key=lambda e: e["name"]):
+                if entry["name"] in present and entry.get("md5") not in seen:
+                    seen.add(entry.get("md5"))
+                    clips.append(present[entry["name"]])
+            LOGGER.info("Manifest: %d entries, %d present, %d after dedup",
+                        len(manifest), len(present), len(clips))
+        else:
+            clips = sorted(present.values())
+        # Split by position in the sorted clip list, so it is stable as more clips download.
+        is_val = [int(c.name.rsplit("_", 1)[-1]) % val_every == 0 if c.name[-1].isdigit()
+                  else i % val_every == 0 for i, c in enumerate(clips)]
         self.clips = [c for c, v in zip(clips, is_val) if v == (split == "val")]
-        self.frames = {c: sorted(p.name for p in (c / "Input").glob("*.exr")) for c in self.clips}
-        self.clips = [c for c in self.clips if len(self.frames[c]) >= num_frames]
+        self.frames = {c: sorted(p.name for p in (c / "Input").glob("Frame_*.exr"))
+                       for c in self.clips}
+        self.clips = [
+            c for c in self.clips
+            if len(self.frames[c]) >= num_frames
+            and all(len(list((c / f).glob("Frame_*.exr"))) == len(self.frames[c])
+                    for f in FOLDERS)
+        ]
+        if not self.clips:
+            raise ValueError(f"No complete {split} clips of >= {num_frames} frames under {root} "
+                             f"(val is every {val_every}th clip number).")
         self.num_frames = num_frames
         self.augment = augment or ClipAugment()
         self.samples_per_epoch = samples_per_epoch
@@ -140,15 +190,15 @@ class CorridorKeyClips(Dataset):
                 stacks[folder].append(self._load(clip, folder, name))
         rgb = {k: torch.stack(v) for k, v in stacks.items()}
 
-        alpha = rgb["Alpha"]
-        alpha = alpha[:, 3:4] if alpha.shape[1] == 4 else alpha[:, :1]
-        alpha = alpha.clamp(0.0, 1.0)
+        # Matte is in R (=G=B); A is always 1. Clamp the filtering overshoot.
+        alpha = rgb["Alpha"][:, :1].clamp(0.0, 1.0)
         fg = rgb["FG"][:, :3]
         if self.fg_premultiplied:
-            fg = fg / alpha.clamp(min=1e-4)
+            # Un-premultiply in linear light. Where alpha ~ 0 the colour is undefined; the FG loss
+            # is alpha-weighted, so whatever lands there barely matters.
+            fg = torch.where(alpha > 1e-3, fg / alpha.clamp(min=1e-3), torch.zeros_like(fg))
         streams = {"input": rgb["Input"][:, :3], "fg": fg, "bg": rgb["BG"][:, :3]}
         if self.linear_exr:
-            # HDR highlights above 1.0 are clipped; fine for a first experiment.
             streams = {k: linear_to_srgb(v) for k, v in streams.items()}
         streams = {k: v.clamp(0.0, 1.0) for k, v in streams.items()}
         streams["alpha"] = alpha

@@ -1,9 +1,11 @@
-"""Check the CorridorKey EXRs before training, and print which flags train_keyer.py needs.
+"""Sanity-check a CorridorKey download before training.
 
-Answers the open questions in ``depth_pro_2/keying/data.py``: channel layout, value range
-(linear HDR vs. sRGB), whether FG is premultiplied, and whether Input = FG*A + BG*(1-A).
+* Lists which manifest clips are present, missing, or incomplete.
+* Verifies clips against the manifest's md5 (``--verify N`` clips, ``--verify -1`` for all).
+* Prints value ranges for a few frames and checks the README's compositing rule in linear light,
+  ``Input = FG_premult + BG * (1 - Alpha)``, which the composite loss depends on.
 
-    python scripts/inspect_corridorkey.py /data/CorridorKeyDataset --clips 3
+    python scripts/inspect_corridorkey.py D:/CorridorKey --clips 3 --verify 5
 """
 
 from __future__ import annotations
@@ -13,64 +15,71 @@ from pathlib import Path
 
 import numpy as np
 
-from depth_pro_2.keying.data import FOLDERS, read_exr
+from depth_pro_2.keying.data import FOLDERS, clip_md5, load_manifest, read_exr
 
 
 def describe(name: str, x: np.ndarray) -> None:
     q = np.quantile(x, [0.0, 0.01, 0.5, 0.99, 1.0])
-    print(f"  {name:6s} shape={x.shape} dtype={x.dtype} quantiles(0,1,50,99,100%)="
+    print(f"  {name:6s} shape={x.shape} quantiles(0,1,50,99,100%)="
           + ", ".join(f"{v:.4f}" for v in q))
-
-
-def composite_error(inp, fg, a, bg) -> float:
-    return float(np.abs(fg * a + bg * (1 - a) - inp).mean())
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("root", type=Path)
-    p.add_argument("--clips", type=int, default=3)
+    p.add_argument("--clips", type=int, default=3, help="Clips to print value stats for")
+    p.add_argument("--verify", type=int, default=0, help="Clips to md5-check (-1: all present)")
     args = p.parse_args()
 
-    clips = sorted(c for c in args.root.iterdir() if (c / "Input").is_dir())
-    lengths = [len(list((c / "Input").glob("*.exr"))) for c in clips]
-    print(f"{len(clips)} clips, {sum(lengths)} frames, length min/median/max = "
-          f"{min(lengths)}/{int(np.median(lengths))}/{max(lengths)}")
+    manifest = load_manifest(args.root) or []
+    present = sorted(c for c in args.root.iterdir() if (c / "Input").is_dir())
+    by_name = {e["name"]: e for e in manifest}
+    incomplete = []
+    for clip in present:
+        expected = by_name.get(clip.name, {}).get("frames")
+        counts = {f: len(list((clip / f).glob("Frame_*.exr"))) for f in FOLDERS}
+        if len(set(counts.values())) > 1 or (expected and counts["Input"] != expected):
+            incomplete.append((clip.name, counts, expected))
+    print(f"manifest: {len(manifest)} clips; present: {len(present)}; "
+          f"incomplete: {len(incomplete)}")
+    for name, counts, expected in incomplete[:10]:
+        print(f"  incomplete {name}: {counts}, manifest says {expected}")
+    md5s = [e.get("md5") for e in manifest]
+    print(f"duplicate md5s in manifest: {len(md5s) - len(set(md5s))}")
 
-    votes = {"straight": 0, "premultiplied": 0, "linear": 0, "srgb": 0}
-    for clip in clips[: args.clips]:
-        name = sorted((clip / "Input").glob("*.exr"))[0].name
+    to_verify = present if args.verify < 0 else present[: args.verify]
+    bad = 0
+    for clip in to_verify:
+        expected = by_name.get(clip.name, {}).get("md5")
+        if expected is None:
+            continue
+        ok = clip_md5(clip) == expected
+        bad += not ok
+        print(f"  md5 {clip.name}: {'ok' if ok else 'MISMATCH (re-download this clip)'}")
+    if to_verify:
+        print(f"md5: {len(to_verify) - bad}/{len(to_verify)} ok")
+
+    worst = 0.0
+    for clip in present[: args.clips]:
+        name = sorted((clip / "Input").glob("Frame_*.exr"))[0].name
         print(f"{clip.name}/{name}")
         data = {f: read_exr(clip / f / name) for f in FOLDERS}
         for f, x in data.items():
             describe(f, x)
-        a = data["Alpha"][..., 3:4] if data["Alpha"].shape[-1] == 4 else data["Alpha"][..., :1]
+        a = data["Alpha"][..., :1]
         inp, fg, bg = (data[k][..., :3] for k in ("Input", "FG", "BG"))
-        if data["FG"].shape[-1] == 4:
-            diff = np.abs(data["FG"][..., 3:4] - a).mean()
-            print(f"  FG has an alpha channel; mean |FG.A - Alpha| = {diff:.5f}")
+        err_premult = float(np.abs(fg + bg * (1 - a) - inp).mean())
+        err_straight = float(np.abs(fg * a + bg * (1 - a) - inp).mean())
+        print(f"  composite |error| as premultiplied: {err_premult:.5f}  as straight: "
+              f"{err_straight:.5f}  (mean |Input| {float(np.abs(inp).mean()):.4f})")
+        worst = max(worst, err_premult)
 
-        # Compositing is exact only in the renderer's space, assumed linear.
-        e_straight = composite_error(inp, fg, a, bg)
-        e_premult = float(np.abs(fg + bg * (1 - a) - inp).mean())
-        print(f"  composite error, FG straight: {e_straight:.5f}  premultiplied: {e_premult:.5f}")
-        if min(e_straight, e_premult) > 0.01:
-            print("  WARNING: neither matches; BG may not be the plate behind Input. "
-                  "The composite loss would then be wrong: pass --loss-weight composite=0.")
-        votes["straight" if e_straight < e_premult else "premultiplied"] += 1
-        # Values well above 1 suggest scene-linear HDR.
-        votes["linear" if inp.max() > 1.05 or np.median(inp) < 0.25 else "srgb"] += 1
-
-    print("\nRecommendation (heuristic, check the numbers above):")
-    flags = []
-    if votes["premultiplied"] > votes["straight"]:
-        flags.append("--fg-premultiplied")
-    if votes["srgb"] > votes["linear"]:
-        flags.append("--srgb-exr")
-    print("  train_keyer.py flags:", " ".join(flags) or "(defaults: straight FG, linear EXR)")
-    best = min(votes["straight"], votes["premultiplied"])
-    if best:
-        print("  Mixed composite votes across clips; inspect more clips.")
+    if present[: args.clips]:
+        if worst < 0.01:
+            print("\nOK: FG is premultiplied and Input = FG + BG*(1-A). Default flags are right.")
+        else:
+            print("\nWARNING: the premultiplied composite does not match. If 'as straight' does, "
+                  "train with --fg-straight; if neither does, add --loss-weight composite=0.")
 
 
 if __name__ == "__main__":
