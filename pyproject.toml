@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 coreml = ["coremltools==9.0"]
+keying = ["OpenEXR>=3.3"]
 
 [project.scripts]
 depth-pro-2 = "depth_pro_2.cli:main_cli"

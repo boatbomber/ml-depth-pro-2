@@ -1,0 +1,63 @@
+# Keying experiment: Depth Pro 2 → RGBA greenscreen keyer
+
+A learning experiment: fine-tune Depth Pro 2 on the
+[CorridorKey dataset](https://huggingface.co/datasets/nikopueringer/CorridorKeyDataset) to output
+alpha plus an unmixed, despilled foreground for video. Apple's weights and CorridorKey are both
+non-commercial; this is for understanding the architecture, not for shipping.
+
+## What changed from depth
+
+| Part | Depth Pro 2 | Keyer |
+| --- | --- | --- |
+| Encoder (DINOv3 ViT + cross-frame attention) | as is | as is, optional grad checkpointing / freezing |
+| Reassemble + DPT decoder (ends at 1/2 res) | as is | as is |
+| Pixel path | none (finest learned features are 1/16 tokens) | `DetailBranch`: convs on raw RGB at 1 and 1/2 res |
+| Head | 1 ch, ReLU inverse depth | 4 ch: sigmoid alpha + FG as residual on the input |
+| Losses | (not released) | alpha L1, Laplacian, gradient; alpha-weighted FG; composite (linear light); frame-difference temporal |
+
+Code: `src/depth_pro_2/keying/` (model, losses, data, colour), `scripts/train_keyer.py`,
+`scripts/inspect_corridorkey.py`, `scripts/key_video.py`.
+
+## Running it
+
+```bash
+uv sync --extra keying    # adds OpenEXR for reading the dataset
+
+# 1. Smoke test, CPU, no downloads (~1 min).
+uv run python scripts/train_keyer.py --synthetic --preset depthpro2-s --init random \
+    --crop 128 --frames 3 --steps 20 --workers 0 --out out/smoke
+
+# 2. Check the dataset's EXR conventions and get the right flags.
+uv run python scripts/inspect_corridorkey.py /path/to/CorridorKeyDataset --clips 5
+
+# 3. Train. Apple weights download on first use (or put them in ./checkpoints/).
+uv run python scripts/train_keyer.py --data /path/to/CorridorKeyDataset \
+    --preset depthpro2-l --init apple --frames 4 --crop 512 --grad-checkpointing \
+    --out out/l-corridorkey
+
+# 4. Key a video.
+uv run python scripts/key_video.py out/l-corridorkey/last.pt shot.mp4 -o out/keyed
+```
+
+Outputs: `out/<run>/log.jsonl` (losses, grad norm, memory), `previews/*.png` (rows are frames;
+columns are input, GT alpha, predicted alpha, predicted FG over a checkerboard, GT FG over a
+checkerboard), `last.pt`.
+
+Memory knobs if L does not fit: `--crop 384`, `--frames 2`, `--freeze-blocks 12`, or start with
+`--preset depthpro2-b` / `-s` to iterate faster.
+
+## Guesses to verify (marked GUESS in the code)
+
+- CorridorKey EXRs are scene-linear; FG is straight colour; `Input = FG·A + BG·(1−A)` in linear,
+  so BG is the plate. `inspect_corridorkey.py` checks all three and prints the flags to use
+  (`--srgb-exr`, `--fg-premultiplied`, `--loss-weight composite=0`).
+- HDR values above 1.0 are clipped after the sRGB conversion.
+- Loss weights, learning rates (new 3e-4, decoder 1e-4, encoder 1e-5), crop scale range.
+- Validation split is every 25th clip.
+
+## Things worth trying once the baseline trains
+
+- `--init dinov3` vs `--init apple`: how much does depth pretraining help matting? This is the
+  question that matters for our own model, which will start from DINOv3.
+- Longer clips (`--frames 8+`) and whether cross-frame attention reduces alpha flicker.
+- Overlapping, blended clip inference in `key_video.py`, as in Depth Pro 2's buffered mode.
