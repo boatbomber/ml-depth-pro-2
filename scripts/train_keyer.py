@@ -69,6 +69,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-every", type=int, default=20)
     p.add_argument("--val-every", type=int, default=1000)
     p.add_argument("--val-clips", type=int, default=16)
+    p.add_argument("--snapshot-steps", type=int, nargs="*", default=[],
+                   help="Also save model-only weights at these steps (model_<step>.pt)")
     p.add_argument("--save-every", type=int, default=2000)
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
@@ -270,6 +272,10 @@ def main() -> None:
             LOGGER.info("VAL " + " ".join(f"{k}={v:.4g}" for k, v in record.items()))
             log_file.write(json.dumps(record) + "\n")
             log_file.flush()
+
+        if step in args.snapshot_steps:
+            torch.save({"model": model.state_dict(), "step": step, "preset": args.preset},
+                       args.out / f"model_{step:07d}.pt")
 
         if step % args.save_every == 0 or step == args.steps:
             ckpt = {"model": model.state_dict(), "optimizer": optimizer.state_dict(),

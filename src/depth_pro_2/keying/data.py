@@ -173,19 +173,10 @@ class CorridorKeyClips(Dataset):
     def _load(self, clip: Path, folder: str, name: str) -> torch.Tensor:
         return torch.from_numpy(read_exr(clip / folder / name)).permute(2, 0, 1)
 
-    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
-        rng = random.Random(index) if self.split == "val" else random
-        clip = self.clips[rng.randrange(len(self.clips))]
-        names = self.frames[clip]
-        stride = rng.choice(self.augment.frame_strides)
-        span = (self.num_frames - 1) * stride + 1
-        if span > len(names):
-            stride, span = 1, self.num_frames
-        start = rng.randint(0, len(names) - span)
-        picked = names[start : start + span : stride]
-
+    def load_frames(self, clip: Path, names: list[str]) -> dict[str, torch.Tensor]:
+        """Full-resolution ``input``, ``fg`` (straight, sRGB), ``bg`` and ``alpha`` for frames."""
         stacks: dict[str, list[torch.Tensor]] = {k: [] for k in FOLDERS}
-        for name in picked:
+        for name in names:
             for folder in FOLDERS:
                 stacks[folder].append(self._load(clip, folder, name))
         rgb = {k: torch.stack(v) for k, v in stacks.items()}
@@ -202,6 +193,20 @@ class CorridorKeyClips(Dataset):
             streams = {k: linear_to_srgb(v) for k, v in streams.items()}
         streams = {k: v.clamp(0.0, 1.0) for k, v in streams.items()}
         streams["alpha"] = alpha
+        return streams
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        rng = random.Random(index) if self.split == "val" else random
+        clip = self.clips[rng.randrange(len(self.clips))]
+        names = self.frames[clip]
+        stride = rng.choice(self.augment.frame_strides)
+        span = (self.num_frames - 1) * stride + 1
+        if span > len(names):
+            stride, span = 1, self.num_frames
+        start = rng.randint(0, len(names) - span)
+        picked = names[start : start + span : stride]
+
+        streams = self.load_frames(clip, picked)
 
         if self.split == "train":
             streams = _resize_and_crop(streams, self.augment)
