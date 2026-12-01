@@ -57,7 +57,7 @@ def main() -> None:
 
     buffer, start = [], 0
     for index, image in enumerate(read_frames(args.input)):
-        t = torch.from_numpy(image).permute(2, 0, 1).float() / 255
+        t = torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255
         if args.max_side and max(t.shape[-2:]) > args.max_side:
             s = args.max_side / max(t.shape[-2:])
             size = (round(t.shape[1] * s), round(t.shape[2] * s))
