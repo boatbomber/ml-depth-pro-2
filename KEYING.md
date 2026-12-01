@@ -27,15 +27,22 @@ uv sync --extra keying    # adds OpenEXR for reading the dataset
 uv run python scripts/train_keyer.py --synthetic --preset depthpro2-s --init random \
     --crop 128 --frames 3 --steps 20 --workers 0 --out out/smoke
 
-# 2. Check the dataset's EXR conventions and get the right flags.
+# 2. Download the dataset (gated: your HF account needs access). Use a read token from
+#    https://huggingface.co/settings/tokens. Start with ~10 clips; the full set is ~450 GB.
+uv run hf auth login
+uv run hf download nikopueringer/CorridorKeyDataset --repo-type dataset \
+    --include "Clip_000*/*" --local-dir /path/to/CorridorKeyDataset
+#    Later, drop --include for everything (it resumes and skips files already present).
+
+# 3. Check the dataset's EXR conventions and get the right flags.
 uv run python scripts/inspect_corridorkey.py /path/to/CorridorKeyDataset --clips 5
 
-# 3. Train. Apple weights download on first use (or put them in ./checkpoints/).
+# 4. Train. Apple weights download on first use (or put them in ./checkpoints/).
 uv run python scripts/train_keyer.py --data /path/to/CorridorKeyDataset \
     --preset depthpro2-l --init apple --frames 4 --crop 512 --grad-checkpointing \
     --out out/l-corridorkey
 
-# 4. Key a video.
+# 5. Key a video.
 uv run python scripts/key_video.py out/l-corridorkey/last.pt shot.mp4 -o out/keyed
 ```
 
