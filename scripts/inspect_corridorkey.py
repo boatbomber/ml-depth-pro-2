@@ -48,16 +48,18 @@ def main() -> None:
     print(f"duplicate md5s in manifest: {len(md5s) - len(set(md5s))}")
 
     to_verify = present if args.verify < 0 else present[: args.verify]
-    bad = 0
+    bad = checked = 0
     for clip in to_verify:
         expected = by_name.get(clip.name, {}).get("md5")
         if expected is None:
+            print(f"  md5 {clip.name}: not in manifest, skipped")
             continue
+        checked += 1
         ok = clip_md5(clip) == expected
         bad += not ok
         print(f"  md5 {clip.name}: {'ok' if ok else 'MISMATCH (re-download this clip)'}")
     if to_verify:
-        print(f"md5: {len(to_verify) - bad}/{len(to_verify)} ok")
+        print(f"md5: {checked - bad}/{checked} ok")
 
     worst = 0.0
     for clip in present[: args.clips]:

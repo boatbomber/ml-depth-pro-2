@@ -209,7 +209,8 @@ class CorridorKeyClips(Dataset):
             state = random.getstate()
             random.seed(index)
             streams = _resize_and_crop(
-                streams, ClipAugment(self.augment.crop, (1.0, 1.0), False, (1,))
+                # Scale 0 means "smallest that covers the crop": the whole (square) frame.
+                streams, ClipAugment(self.augment.crop, (0.0, 0.0), False, (1,))
             )
             random.setstate(state)
         return streams

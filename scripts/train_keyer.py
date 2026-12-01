@@ -174,8 +174,15 @@ def main() -> None:
             fg_premultiplied=not args.fg_straight,
         )
         train_set = CorridorKeyClips(args.data, split="train", **common)
-        val_set = CorridorKeyClips(args.data, split="val", samples_per_epoch=args.val_clips,
-                                   **common)
+        try:
+            val_set = CorridorKeyClips(args.data, split="val", samples_per_epoch=args.val_clips,
+                                       **common)
+        except ValueError:
+            # Tiny subsets (e.g. a few sample clips) may have no clip number divisible by 25.
+            LOGGER.warning("No validation clips; validating on training clips instead.")
+            val_set = CorridorKeyClips(args.data, split="train", samples_per_epoch=args.val_clips,
+                                       **common)
+            val_set.split = "val"  # deterministic crops, no augmentation
         LOGGER.info("Clips: %d train, %d val", len(train_set.clips), len(val_set.clips))
 
     # One clip per item: the model's batch axis is the clip's time axis.
