@@ -36,7 +36,7 @@ from ..network.encoder import MultiViewEncoder, autocast_for
 
 LOGGER = logging.getLogger(__name__)
 
-InitMode = Literal["apple", "dinov3", "random"]
+InitMode = Literal["apple", "dinov3", "apple_decoder_dinov3", "random"]
 
 
 def _conv_block(dim_in: int, dim_out: int, stride: int = 1) -> nn.Sequential:
@@ -141,6 +141,8 @@ class DepthPro2Keyer(nn.Module):
 
         ``apple``: encoder + decoder from the Depth Pro 2 checkpoint (non-commercial license).
         ``dinov3``: encoder ViT blocks from timm's DINOv3 weights; reassemble/decoder random.
+        ``apple_decoder_dinov3``: ViT blocks from DINOv3, reassemble + decoder from Apple. The
+        decoder starts out expecting Apple's fine-tuned features, not the original DINOv3 ones.
         ``random``: nothing loaded.
         """
         if mode == "random":
@@ -158,6 +160,10 @@ class DepthPro2Keyer(nn.Module):
             if missing or unexpected:
                 raise RuntimeError(f"Apple init mismatch: {missing=} {unexpected=}")
             LOGGER.info("Loaded %d encoder/decoder tensors from %s", len(keep), uri)
+            return
+        if mode == "apple_decoder_dinov3":
+            self.load_init("apple", apple_checkpoint)
+            self.load_init("dinov3")
             return
         if mode == "dinov3":
             import timm
