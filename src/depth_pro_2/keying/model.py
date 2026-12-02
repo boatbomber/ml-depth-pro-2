@@ -36,7 +36,7 @@ from ..network.encoder import KVCache, MultiViewEncoder, autocast_for, eva_finis
 
 LOGGER = logging.getLogger(__name__)
 
-InitMode = Literal["apple", "dinov3", "apple_decoder_dinov3", "random"]
+InitMode = Literal["apple", "apple_encoder", "dinov3", "apple_decoder_dinov3", "random"]
 
 
 def _conv_block(dim_in: int, dim_out: int, stride: int = 1) -> nn.Sequential:
@@ -144,6 +144,7 @@ class DepthPro2Keyer(nn.Module):
 
         ``apple``: encoder + decoder from the Depth Pro 2 checkpoint (non-commercial license).
         ``dinov3``: encoder ViT blocks from timm's DINOv3 weights; reassemble/decoder random.
+        ``apple_encoder``: ViT from Apple's checkpoint; reassemble and decoder random.
         ``apple_decoder_dinov3``: ViT blocks from DINOv3, reassemble + decoder from Apple. The
         decoder starts out expecting Apple's fine-tuned features, not the original DINOv3 ones.
         ``random``: nothing loaded.
@@ -163,6 +164,13 @@ class DepthPro2Keyer(nn.Module):
             if missing or unexpected:
                 raise RuntimeError(f"Apple init mismatch: {missing=} {unexpected=}")
             LOGGER.info("Loaded %d encoder/decoder tensors from %s", len(keep), uri)
+            return
+        if mode == "apple_encoder":
+            # Apple's ViT (patch embedding, tokens, blocks); reassemble and decoder stay random.
+            fresh = {k: v.clone() for k, v in self.state_dict().items()
+                     if k.startswith(("encoder.reassemble.", "decoder."))}
+            self.load_init("apple", apple_checkpoint)
+            self.load_state_dict(fresh, strict=False)
             return
         if mode == "apple_decoder_dinov3":
             self.load_init("apple", apple_checkpoint)

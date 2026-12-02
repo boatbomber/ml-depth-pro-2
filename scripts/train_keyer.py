@@ -40,8 +40,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--data", type=Path, help="CorridorKeyDataset root (holds Clip_*/ folders)")
     p.add_argument("--synthetic", action="store_true", help="Use synthetic clips (smoke test)")
     p.add_argument("--preset", default="depthpro2-l")
-    p.add_argument("--init", choices=["apple", "dinov3", "apple_decoder_dinov3", "random"],
-                   default="apple")
+    p.add_argument(
+        "--init", default="apple",
+        choices=["apple", "apple_encoder", "dinov3", "apple_decoder_dinov3", "random"],
+    )
     p.add_argument("--apple-checkpoint",
                    help="HF repo id (default apple/DepthPro2-<size>), folder, .safetensors or .pt")
     p.add_argument("--out", type=Path, default=Path("out/keyer"))
@@ -96,7 +98,7 @@ def param_groups(model, args) -> list[dict]:
         else:
             groups["encoder"].append(param)
     lrs = {"new": args.lr_new, "decoder": args.lr_decoder, "encoder": args.lr_encoder}
-    if args.init == "dinov3":
+    if args.init in ("dinov3", "apple_encoder"):
         # Reassemble and decoder start random under a DINOv3 init: train them like new layers.
         lrs["decoder"] = args.lr_new
     if args.init == "random":
