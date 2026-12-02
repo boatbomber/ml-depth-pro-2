@@ -52,6 +52,8 @@ def main() -> None:
     p.add_argument("--frames", type=int, default=0, help="Frames per clip (0: all)")
     p.add_argument("--clips", type=int, default=0, help="Clips to use (0: all)")
     p.add_argument("--split", default="all", choices=["all", "val", "train"])
+    p.add_argument("--causal-window", type=int, default=0,
+                   help="Key causally with this window (as live keying would); 0: joint clips")
     p.add_argument("--json", type=Path)
     args = p.parse_args()
 
@@ -74,6 +76,7 @@ def main() -> None:
         model = create_keyer(state.get("preset", "depthpro2-l"), "random")
         model.load_state_dict(state["model"])
         model.eval()
+        model.causal_window = args.causal_window or None
         per_mode: dict[str, list[dict]] = {"joint": [], "single": []}
         with torch.no_grad():
             for _, s in data:

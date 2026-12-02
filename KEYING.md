@@ -53,6 +53,32 @@ checkerboard), `last.pt`.
 Memory knobs if L does not fit: `--crop 384`, `--frames 2`, `--freeze-blocks 12`, or start with
 `--preset depthpro2-b` / `-s` to iterate faster.
 
+## Live (causal) keying
+
+Depth Pro 2's temporal information flows only through its cross-frame blocks (8 of 24 in L),
+where frames attend to each other's patch tokens with no time position. Two ways to use them:
+
+- Clips (default): every frame in a clip attends to every other one, past and future.
+- Live: frame t attends to itself and the `N - 1` frames before it. At inference, a key-value
+  cache holds the past frames (`DepthPro2Keyer.step` with `KVCache(N)`, or
+  `key_video.py --live --window N`), so each new frame costs the same however long the stream.
+
+`train_keyer.py --causal` trains in exactly the live setting: a mask in the cross-frame blocks
+gives each frame of a clip only its own past window, so training and live keying compute the same
+thing (`tests/test_keying_causal.py` checks this frame by frame). `--window-min/--window-max`
+draw a random window per clip so the model learns both short context and long context; the first
+frames of every clip have little context, like the start of a stream.
+
+```bash
+uv run python scripts/train_keyer.py --data ... --preset depthpro2-l --init apple \
+    --causal --frames 16 --window-min 1 --window-max 16 --crop 512 --grad-checkpointing
+uv run python scripts/key_video.py out/run/last.pt camera.mp4 --live --window 16
+```
+
+Memory (estimated from CPU activation accounting, L, full fine-tune, AdamW, bf16, gradient
+checkpointing; check `max_mem_gb` in `log.jsonl` on the first GPU run):
+about 12 GB at 16 frames x 512 px, about 18-19 GB at 16 x 768, and over 24 GB at 16 x 1024.
+
 ## Dataset conventions (from the CorridorKey README) and remaining guesses
 
 - 1,079 clips, 52,480 frames, 2048x2048 float32 scene-linear RGBA EXRs, A always 1.

@@ -17,6 +17,7 @@ import argparse
 import json
 import logging
 import math
+import random
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -47,6 +48,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--resume", type=Path, help="Checkpoint written by this script")
     # Data.
     p.add_argument("--frames", type=int, default=4, help="Frames per clip (attend together)")
+    p.add_argument("--causal", action="store_true",
+                   help="Causal attention for live keying: frame t sees only the last N frames")
+    p.add_argument("--window-min", type=int, default=1,
+                   help="Causal: smallest context window N sampled per clip (frames, incl. t)")
+    p.add_argument("--window-max", type=int, default=0,
+                   help="Causal: largest N (default --frames); validation uses this")
     p.add_argument("--crop", type=int, nargs="+", default=[512], help="H [W], multiples of 32")
     p.add_argument("--clips-per-step", type=int, default=2, help="Gradient accumulation")
     p.add_argument("--workers", type=int, default=4)
@@ -163,6 +170,10 @@ def main() -> None:
     precision = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}.get(
         args.precision, torch.float32 if device.type == "cpu" else torch.bfloat16
     )
+    args.window_max = args.window_max or args.frames
+    if args.causal and not 1 <= args.window_min <= args.window_max:
+        raise SystemExit("Need 1 <= --window-min <= --window-max.")
+    random.seed(args.seed)
     crop = tuple(args.crop * 2 if len(args.crop) == 1 else args.crop[:2])
 
     if args.synthetic:
@@ -240,6 +251,10 @@ def main() -> None:
                 data_iter = iter(train_loader)
                 batch = next(data_iter)
             batch = {k: v[0].to(device, non_blocking=True) for k, v in batch.items()}
+            if args.causal:
+                # A random window per clip, so the model sees short and long context; the first
+                # frames of every clip also see little context, like the start of a live stream.
+                model.causal_window = random.randint(args.window_min, args.window_max)
             alpha, fg = model(batch["input"])
             terms = keying_losses(alpha, fg, batch["alpha"], batch["fg"], batch["input"],
                                   batch["bg"], weights)
@@ -268,6 +283,7 @@ def main() -> None:
             save_preview(args.out / "previews" / f"train_{step:07d}.png", batch, alpha, fg)
 
         if step % args.val_every == 0 or step == args.steps:
+            model.causal_window = args.window_max if args.causal else None
             record = validate(model, val_loader, device, weights, step, args.out / "previews")
             record["step"] = step
             LOGGER.info("VAL " + " ".join(f"{k}={v:.4g}" for k, v in record.items()))

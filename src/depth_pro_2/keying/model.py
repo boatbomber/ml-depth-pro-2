@@ -32,7 +32,7 @@ from ..model import (
     load_checkpoint,
 )
 from ..network.decoder import DPTDecoder
-from ..network.encoder import MultiViewEncoder, autocast_for
+from ..network.encoder import KVCache, MultiViewEncoder, autocast_for, eva_finish, eva_qkv_rope
 
 LOGGER = logging.getLogger(__name__)
 
@@ -130,6 +130,9 @@ class DepthPro2Keyer(nn.Module):
         self.head = RGBAHead(self.decoder.dim_out)
         self.precision = precision
         self.grad_checkpointing = False
+        # None: frames in a clip all attend to each other (buffered). An int N: frame t attends
+        # only to frames t-N+1..t, exactly what the live KV-cache stream computes.
+        self.causal_window: int | None = None
         self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1), False)
         self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1), False)
 
@@ -192,30 +195,83 @@ class DepthPro2Keyer(nn.Module):
     # ----------------------------------------------------------------------------------------
     # Forward.
 
+    def _causal_cross_frame(
+        self, block: nn.Module, tokens: torch.Tensor, rope: torch.Tensor, window: int
+    ) -> torch.Tensor:
+        """One cross-frame block where frame t attends only to frames t-window+1..t.
+
+        Mirrors ``MultiViewEncoder.cached_cross_frame_attention`` for every frame at once: each
+        frame's patches attend to the mean class/register tokens of its visible frames, then to
+        those frames' patches. Earlier frames never depend on later ones, so a frame's result is
+        what the live stream (``KVCache(window)``) computes when that frame arrives.
+        """
+        enc = self.encoder
+        npt = enc.num_prefix_tokens
+        num_frames = tokens.shape[0]
+        prefix, patches = tokens[:, :npt], tokens[:, npt:]
+        q, k, v = eva_qkv_rope(block, patches, rope, 0)  # (T, h, N, d)
+
+        frame = torch.arange(num_frames, device=tokens.device)
+        # visible[t, s]: frame t sees frame s.
+        visible = (frame[None, :] <= frame[:, None]) & (frame[None, :] > frame[:, None] - window)
+        weights = visible.to(prefix.dtype) / visible.sum(1, keepdim=True).to(prefix.dtype)
+        pooled = torch.einsum("ts,spc->tpc", weights, prefix)  # (T, P, C)
+        _, pk, pv = eva_qkv_rope(block, pooled, None, npt)  # (T, h, P, d)
+
+        # One attention call per query frame over the contiguous run of frames it sees: no mask,
+        # so fused (flash / memory-efficient) kernels apply and memory stays linear in tokens.
+        attended = []
+        for t in range(num_frames):
+            first = max(0, t - window + 1)
+            heads, dim = k.shape[1], k.shape[3]
+            seen_k = k[first : t + 1].transpose(0, 1).reshape(1, heads, -1, dim)
+            seen_v = v[first : t + 1].transpose(0, 1).reshape(1, heads, -1, dim)
+            keys = torch.cat([pk[t : t + 1], seen_k], dim=2)
+            values = torch.cat([pv[t : t + 1], seen_v], dim=2)
+            attended.append(F.scaled_dot_product_attention(q[t : t + 1], keys, values))
+        attended = torch.cat(attended)
+        return torch.cat([prefix, eva_finish(block, patches, attended)], dim=1)
+
     def _encode(self, x: torch.Tensor) -> tuple[list[torch.Tensor], tuple[int, int]]:
-        """``MultiViewEncoder.encode`` without a cache, with optional gradient checkpointing."""
+        """``MultiViewEncoder.encode`` without a cache, optionally causal and checkpointed."""
         enc = self.encoder
         grid_size = (x.shape[-2] // enc.patch_size, x.shape[-1] // enc.patch_size)
         rope = enc.rope.get_embed(shape=grid_size)
         tokens = enc.embed(x)
         features = []
+        window = self.causal_window
         for idx, block in enumerate(enc.blocks):
-            if idx in enc.cross_frame_blocks:
+            if idx not in enc.cross_frame_blocks:
+                fn = lambda t, b=block: b(t, rope=rope)  # noqa: E731
+            elif window is None:
                 fn = lambda t, b=block: enc.cross_frame_attention(b, t, rope)  # noqa: E731
             else:
-                fn = lambda t, b=block: b(t, rope=rope)  # noqa: E731
+                fn = lambda t, b=block: self._causal_cross_frame(b, t, rope, window)  # noqa: E731
             use_ckpt = self.grad_checkpointing and self.training and tokens.requires_grad
             tokens = checkpoint(fn, tokens, use_reentrant=False) if use_ckpt else fn(tokens)
             if idx in enc.reassembled_blocks:
                 features.append(tokens[:, enc.num_prefix_tokens :])
         return features, grid_size
 
+    def _decode(
+        self, features: list[torch.Tensor], grid_size: tuple[int, int], x: torch.Tensor,
+        rgb: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-frame part: reassemble, DPT decoder, detail branch and RGBA head."""
+        with autocast_for(rgb.device, self.precision)():
+            pyramid = self.encoder.reassemble_tokens(features, grid_size)
+            decoded = self.decoder(pyramid)
+            detail_full, detail_half = self.detail(x)
+        # The head runs in float32: alpha edges are where low precision shows first.
+        return self.head(decoded.float(), detail_full.float(), detail_half.float(), rgb.float())
+
     def forward(self, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Key one clip.
 
         Args:
             rgb: Frames ``(T, 3, H, W)`` in [0, 1] (not normalized), H and W multiples of 32.
-                All T frames attend to each other in the cross-frame blocks.
+                Frames attend to each other in the cross-frame blocks: all of them, or with
+                ``causal_window`` set, each only to itself and the frames just before it.
 
         Returns:
             alpha ``(T, 1, H, W)`` and straight (un-premultiplied) foreground ``(T, 3, H, W)``.
@@ -224,14 +280,32 @@ class DepthPro2Keyer(nn.Module):
         if height % INPUT_MULTIPLE or width % INPUT_MULTIPLE:
             raise ValueError(f"H and W must be multiples of {INPUT_MULTIPLE}, got {height}x{width}")
         x = (rgb - self.mean) / self.std
-        autocast = autocast_for(rgb.device, self.precision)
-        with autocast():
+        with autocast_for(rgb.device, self.precision)():
             features, grid_size = self._encode(x)
-            pyramid = self.encoder.reassemble_tokens(features, grid_size)
-            decoded = self.decoder(pyramid)
-            detail_full, detail_half = self.detail(x)
-        # The head runs in float32: alpha edges are where low precision shows first.
-        return self.head(decoded.float(), detail_full.float(), detail_half.float(), rgb.float())
+        if not (self.grad_checkpointing and self.training):
+            return self._decode(features, grid_size, x, rgb)
+        # Decode frame by frame under checkpointing: the decoder and full-res head would
+        # otherwise keep activations for every frame of a long clip at once.
+        outputs = [
+            checkpoint(
+                self._decode, [f[t : t + 1] for f in features], grid_size, x[t : t + 1],
+                rgb[t : t + 1], use_reentrant=False,
+            )
+            for t in range(rgb.shape[0])
+        ]
+        return torch.cat([o[0] for o in outputs]), torch.cat([o[1] for o in outputs])
+
+    @torch.no_grad()
+    def step(self, rgb: torch.Tensor, cache: KVCache) -> tuple[torch.Tensor, torch.Tensor]:
+        """Live keying: one frame ``(1, 3, H, W)`` in, attending the frames ``cache`` holds.
+
+        Open ``KVCache(window)`` per video; each call adds the frame to it. Matches ``forward``
+        with ``causal_window = window`` on the whole sequence, frame for frame.
+        """
+        x = (rgb - self.mean) / self.std
+        with autocast_for(rgb.device, self.precision)():
+            features, grid_size = self.encoder.encode(x, cache)
+        return self._decode(features, grid_size, x, rgb)
 
     @torch.no_grad()
     def key(self, rgb: torch.Tensor) -> torch.Tensor:
